@@ -12,22 +12,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 ENV TMPDIR=/app/tmp HOME=/root
-RUN mkdir -p /app/tmp && python -m camoufox fetch || true
+RUN mkdir -p /app/tmp && python -m camoufox fetch official/158.0.1-beta.41 && python -m camoufox list
 # Strip the fat: most bundled fonts, test/addon payloads, ML runtimes.
-RUN B=$(ls -d /root/.cache/camoufox/browsers/official/*/ | head -1) && \
-    echo "browser dir: $B" && \
+RUN ls -la /root/.cache/ && \
+    C=$(ls -d /root/.cache/camoufox /root/.cache/camoucat 2>/dev/null | head -1) && \
+    B=$(ls -d $C/browsers/official/*/ | head -1) && \
+    echo "cache: $C browser: $B" && \
     rm -rf "$B/fonts/L" "$B/fonts/LM" "$B/fonts/LMW" "$B/fonts/LW" \
            "$B/fonts/MW" "$B/fonts/W" "$B/gfxtest" "$B/gmp-clearkey" \
            "$B/libonnxruntime.so" "$B/libmozinference.so" && \
-    mkdir -p /root/.cache/camoucat && \
-    rm -rf /root/.cache/camoucat/browsers && \
-    ln -s /root/.cache/camoufox/browsers /root/.cache/camoucat/browsers && \
-    cp /root/.cache/camoufox/config.json /root/.cache/camoucat/config.json && \
+    for d in camoufox camoucat; do \
+      mkdir -p /root/.cache/$d; \
+      if [ ! -e /root/.cache/$d/browsers ]; then ln -s $C/browsers /root/.cache/$d/browsers; fi; \
+      cp -n $C/config.json /root/.cache/$d/config.json 2>/dev/null || true; \
+    done && \
     touch /root/.cache/camoucat/.0.5_FLAG && \
-    chmod -R a+rX /root/.cache /usr/local/lib/python3.12/site-packages/fpgen 2>/dev/null; du -sh /root/.cache/camoufox
+    chmod -R a+rX /root/.cache /usr/local/lib/python3.12/site-packages/fpgen 2>/dev/null; \
+    du -sh $C
 COPY app/ ./app/
 COPY perchance-test/ ./perchance-test/
 EXPOSE 8000
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
-
-# trigger redeploy
