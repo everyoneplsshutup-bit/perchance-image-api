@@ -22,6 +22,7 @@ template — so `style` here is applied as a prompt hint, honestly documented.
 """
 
 import asyncio
+import base64 as _b64
 import json
 import os
 import random
@@ -29,13 +30,15 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+
+from . import duck
 
 BASE = "https://image-generation.perchance.org/api"
 APP_DIR = Path(__file__).resolve().parent.parent
@@ -195,6 +198,20 @@ def img_url(filename: str) -> str:
     return f"{PUBLIC_BASE}/img/{filename}" if PUBLIC_BASE else f"/img/{filename}"
 
 
+def build_proxy():
+    """Explicit proxy with auth passed separately. httpx mis-parses this VM's
+    credential-bearing proxy URL from the environment, so the client must
+    never read the env vars itself (trust_env=False below)."""
+    raw = os.environ.get("https_proxy") or os.environ.get("http_proxy") or ""
+    if not raw:
+        return None
+    u = urlparse(raw)
+    if not u.hostname:
+        return None
+    url = f"{u.scheme or 'http'}://{u.hostname}:{u.port or 3128}"
+    if u.username:
+        return httpx.Proxy(url, auth=(u.username, u.password or ""))
+    return url
 
 
 async def run_generation(prompt, style, count, resolution, seed, negative):
@@ -211,11 +228,21 @@ async def run_generation(prompt, style, count, resolution, seed, negative):
     out = []
     failed = None
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=120.0, trust_env=False, proxy=build_proxy()) as client:
             for idx in range(count):
                 if idx > 0:
                     await asyncio.sleep(12)
                 try:
+                    try:
+                        data = await asyncio.to_thread(duck.generate, effective)
+                        name = f"duck-{uuid.uuid4().hex[:16]}.jpg"
+                        (CACHE / name).write_bytes(data)
+                        out.append({"id": name[:-4], "file": name, "url": img_url(name),
+                                    "width": None, "height": None, "seed": seed,
+                                    "engine": "duck"})
+                        continue
+                    except Exception:
+                        pass  # fall through to Perchance / Pollinations
                     if key:
                         try:
                             data = await generate_one(client, key, effective, negative, seed, resolution)
@@ -269,8 +296,9 @@ def root():
 def health():
     key, src = load_key()
     return {"status": "ok", "key_present": bool(key), "key_source": src,
-            "engines": {"perchance": "ready" if key else "no_key",
-                        "pollinations": "ready"}}
+            "engines": {"duck": "ready", "perchance": "ready" if key else "no_key",
+                        "pollinations": "ready"},
+            "duck": duck.status()}
 
 
 @app.get("/v1/features")
@@ -352,8 +380,10 @@ async def generate_post(request: Request, body: GenerateBody):
 
 class OpenAIBody(BaseModel):
     prompt: str
+    model: str = "duck-image"
     n: int = 1
-    size: str = "768x768"
+    size: str = "1024x1024"
+    response_format: str = "url"
 
 
 @app.post("/v1/images/generations")
@@ -364,8 +394,69 @@ async def openai_generations(request: Request, body: OpenAIBody):
     resolution = size_map.get(body.size, "768x768")
     n = max(1, min(body.n, 16))
     images, _partial = await run_generation(body.prompt, "", n, resolution, -1, "")
-    return {"created": int(time.time()),
-            "data": [{"url": im["url"]} for im in images]}
+    base = str(request.base_url).rstrip("/")
+    data = []
+    for im in images:
+        if body.response_format == "b64_json":
+            data.append({"b64_json": _b64.b64encode((CACHE / im["file"]).read_bytes()).decode()})
+        else:
+            data.append({"url": im["url"] if im["url"].startswith("http") else base + im["url"]})
+    return {"created": int(time.time()), "data": data}
+
+
+
+@app.get("/v1/models")
+def openai_models():
+    now = int(time.time())
+    return {"object": "list", "data": [
+        {"id": "duck-image", "object": "model", "created": now, "owned_by": "duck"},
+        {"id": "duck-chat", "object": "model", "created": now, "owned_by": "duck"},
+    ]}
+
+
+class ChatBody(BaseModel):
+    model: str = "duck-chat"
+    messages: list = []
+    stream: bool = False
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat(request: Request, body: ChatBody):
+    check_rate(request.client.host if request.client else "unknown")
+    parts = []
+    for m in body.messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, list):
+            content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+        if content:
+            parts.append(f"{role}: {content}" if role != "user" else content)
+    if not parts:
+        raise HTTPException(400, "messages required")
+    try:
+        reply = await asyncio.to_thread(duck.chat, "\n\n".join(parts))
+    except Exception as e:
+        raise HTTPException(502, f"duck chat failed: {e}")
+    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+    now = int(time.time())
+    if body.stream:
+        def gen():
+            chunk = {"id": cid, "object": "chat.completion.chunk", "created": now,
+                     "model": body.model,
+                     "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply},
+                                  "finish_reason": None}]}
+            yield f"data: {json.dumps(chunk)}\n\n"
+            done = {"id": cid, "object": "chat.completion.chunk", "created": now,
+                    "model": body.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            yield f"data: {json.dumps(done)}\n\n"
+            yield "data: [DONE]\n\n"
+        return StreamingResponse(gen(), media_type="text/event-stream")
+    return {"id": cid, "object": "chat.completion", "created": now, "model": body.model,
+            "choices": [{"index": 0,
+                         "message": {"role": "assistant", "content": reply},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
 
 
 @app.get("/img/{filename}")
