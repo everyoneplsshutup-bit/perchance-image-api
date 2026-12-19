@@ -459,6 +459,65 @@ async def openai_chat(request: Request, body: ChatBody):
             "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}}
 
 
+# --- async jobs: free container CPU is slow, sync requests can hit proxy
+# timeouts (~125s). POST a job, poll GET /v1/jobs/<id> until done. ---
+import threading as _threading
+_jobs = {}
+
+def _run_job(jid, kind, payload):
+    try:
+        if kind == "image":
+            images, partial = asyncio.run(run_generation(
+                payload["prompt"], payload.get("style", ""), payload.get("count", 1),
+                payload.get("resolution", "768x768"), payload.get("seed", -1),
+                payload.get("negative", "")))
+            _jobs[jid] = {"id": jid, "status": "done", "kind": kind,
+                          "images": images, "partial": partial}
+        else:
+            reply = duck.chat(payload["message"])
+            _jobs[jid] = {"id": jid, "status": "done", "kind": kind, "reply": reply}
+    except Exception as e:
+        _jobs[jid] = {"id": jid, "status": "error", "kind": kind, "error": str(e)}
+
+
+@app.post("/v1/jobs/image")
+def job_image(request: Request, body: GenerateBody):
+    check_rate(request.client.host if request.client else "unknown")
+    jid = uuid.uuid4().hex[:16]
+    _jobs[jid] = {"id": jid, "status": "running", "kind": "image"}
+    _threading.Thread(target=_run_job, args=(jid, "image", body.dict()),
+                      daemon=True).start()
+    return {"id": jid, "status": "running",
+            "poll": f"/v1/jobs/{jid}"}
+
+
+class JobChatBody(BaseModel):
+    message: str
+
+
+@app.post("/v1/jobs/chat")
+def job_chat(request: Request, body: JobChatBody):
+    check_rate(request.client.host if request.client else "unknown")
+    jid = uuid.uuid4().hex[:16]
+    _jobs[jid] = {"id": jid, "status": "running", "kind": "chat"}
+    _threading.Thread(target=_run_job, args=(jid, "chat", body.dict()),
+                      daemon=True).start()
+    return {"id": jid, "status": "running", "poll": f"/v1/jobs/{jid}"}
+
+
+@app.get("/v1/jobs/{jid}")
+def job_status(jid: str, request: Request):
+    job = _jobs.get(jid)
+    if not job:
+        raise HTTPException(404, "job not found (container may have slept/restarted)")
+    out = dict(job)
+    if out.get("images"):
+        base = str(request.base_url).rstrip("/")
+        out["images"] = [{**im, "url": im["url"] if im["url"].startswith("http")
+                          else base + im["url"]} for im in out["images"]]
+    return out
+
+
 @app.get("/img/{filename}")
 def serve_img(filename: str):
     if "/" in filename or ".." in filename:

@@ -23,7 +23,7 @@ def _browser_page():
     if _state["page"] is not None:
         return _state["page"]
     from camoufox.sync_api import Camoufox
-    cm = Camoufox(headless=True, geoip=True, i_know_what_im_doing=True,
+    cm = Camoufox(headless=True, geoip=False, i_know_what_im_doing=True,
                   firefox_user_prefs={
                       "browser.tabs.remote.autostart": False,
                       "browser.tabs.remote.autostart.2": False,
