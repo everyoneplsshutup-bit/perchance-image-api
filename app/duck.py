@@ -7,6 +7,9 @@ _worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='duck')
 from pathlib import Path
 
 
+for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+    if os.environ.get(_k, "").strip().lower() in ("none", ""):
+        os.environ.pop(_k, None)
 os.environ.setdefault("TMPDIR", str(Path(__file__).parent / "tmp"))
 Path(os.environ["TMPDIR"]).mkdir(exist_ok=True)
 CACHE = Path(__file__).parent / "cache"; CACHE.mkdir(exist_ok=True)
